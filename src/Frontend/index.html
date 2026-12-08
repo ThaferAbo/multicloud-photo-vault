@@ -103,8 +103,8 @@
     let activeAccount = null;
 
     async function initAuth() {
-        const resp = await msalInstance.handleRedirectPromise();
-        if (resp && resp.account) {
+        let resp = null; try { resp = await msalInstance.handleRedirectPromise(); } catch (err) { console.error(err); alert("Auth error: " + err.message); }
+        if (resp && resp.account) { gtag("event", "entra_login_success", { method: "Microsoft Entra ID" });
             activeAccount = resp.account;
         } else {
             const accounts = msalInstance.getAllAccounts();
@@ -115,7 +115,7 @@
 
     async function signIn() {
         try {
-            const loginResp = await msalInstance.loginPopup({ scopes: CONFIG.scopes });
+            await msalInstance.loginRedirect({ scopes: CONFIG.scopes }); return;
             activeAccount = loginResp.account;
             gtag('event', 'entra_login_success', { method: 'Microsoft Entra ID' });
             updateUI();
@@ -125,7 +125,7 @@
     }
 
     function signOut() {
-        msalInstance.logoutPopup();
+        msalInstance.logoutRedirect();
     }
 
     async function getAccessToken() {
@@ -133,7 +133,7 @@
             const res = await msalInstance.acquireTokenSilent({ scopes: CONFIG.scopes, account: activeAccount });
             return res.accessToken;
         } catch {
-            const res = await msalInstance.acquireTokenPopup({ scopes: CONFIG.scopes });
+            await msalInstance.acquireTokenRedirect({ scopes: CONFIG.scopes }); return;
             return res.accessToken;
         }
     }
@@ -241,3 +241,4 @@
 </script>
 </body>
 </html>
+
