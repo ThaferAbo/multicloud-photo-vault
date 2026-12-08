@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/BackendApi/BackendApi.csproj" />
+    <Project Path="src/ThumbnailLambda/ThumbnailLambda.csproj" />
+  </Folder>
+</Solution>

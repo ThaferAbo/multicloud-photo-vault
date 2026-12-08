@@ -1,0 +1,135 @@
+name: Multi-Cloud CI/CD Pipeline
+
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches: [ main ]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build Backend API & Package Lambda
+        run: |
+          dotnet build src/BackendApi/BackendApi.csproj -c Release
+          dotnet publish src/ThumbnailLambda/ThumbnailLambda.csproj -c Release -r linux-x64 --self-contained false -o src/ThumbnailLambda/publish
+          cd src/ThumbnailLambda/publish && zip -r ../lambda.zip .
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.9.5'
+
+      - name: Authenticate to AWS via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: eu-central-1
+
+      - name: Authenticate to Google Cloud via OIDC
+        id: gcp-auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+
+
+      - name: Terraform Plan (Pull Request)
+        if: github.event_name == 'pull_request'
+        run: |
+          terraform -chdir=infra/aws init
+          terraform -chdir=infra/aws validate
+          terraform -chdir=infra/aws plan
+
+          terraform -chdir=infra/gcp init
+          terraform -chdir=infra/gcp validate
+          terraform -chdir=infra/gcp plan \
+            -var="gcp_project_id=${{ secrets.GCP_PROJECT_ID }}" \
+            -var="aws_s3_bucket=placeholder-bucket" \
+            -var="aws_dynamodb_table=placeholder-table" \
+            -var="aws_access_key_id=placeholder-key" \
+            -var="aws_secret_access_key=placeholder-secret" \
+            -var="entra_tenant_id=${{ secrets.ENTRA_TENANT_ID }}" \
+            -var="entra_client_id=${{ secrets.ENTRA_CLIENT_ID }}"
+
+      # 2. النشر الفعلي عند الدمج في main
+      - name: Deploy AWS Infrastructure
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: tf-aws
+        run: |
+          terraform -chdir=infra/aws init
+          terraform -chdir=infra/aws apply -auto-approve
+          echo "s3_bucket=$(terraform -chdir=infra/aws output -raw s3_bucket_name)" >> $GITHUB_OUTPUT
+          echo "dynamodb_table=$(terraform -chdir=infra/aws output -raw dynamodb_table_name)" >> $GITHUB_OUTPUT
+          echo "aws_key=$(terraform -chdir=infra/aws output -raw bridge_access_key_id)" >> $GITHUB_OUTPUT
+          echo "aws_secret=$(terraform -chdir=infra/aws output -raw bridge_secret_access_key)" >> $GITHUB_OUTPUT
+
+      - name: Deploy GCP Base Infrastructure
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: tf-gcp-base
+        run: |
+          terraform -chdir=infra/gcp init
+          terraform -chdir=infra/gcp apply -auto-approve \
+            -var="gcp_project_id=${{ secrets.GCP_PROJECT_ID }}" \
+            -var="aws_s3_bucket=${{ steps.tf-aws.outputs.s3_bucket }}" \
+            -var="aws_dynamodb_table=${{ steps.tf-aws.outputs.dynamodb_table }}" \
+            -var="aws_access_key_id=${{ steps.tf-aws.outputs.aws_key }}" \
+            -var="aws_secret_access_key=${{ steps.tf-aws.outputs.aws_secret }}" \
+            -var="entra_tenant_id=${{ secrets.ENTRA_TENANT_ID }}" \
+            -var="entra_client_id=${{ secrets.ENTRA_CLIENT_ID }}"
+          echo "repo_url=$(terraform -chdir=infra/gcp output -raw artifact_registry_repo)" >> $GITHUB_OUTPUT
+
+      - name: Build & Push Backend Docker Image to GCP
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: docker-build
+        run: |
+          gcloud auth configure-docker europe-west1-docker.pkg.dev --quiet
+          IMAGE_URI="${{ steps.tf-gcp-base.outputs.repo_url }}/backend-api:${{ github.sha }}"
+          docker build -t "$IMAGE_URI" src/BackendApi
+          docker push "$IMAGE_URI"
+          echo "image_uri=$IMAGE_URI" >> $GITHUB_OUTPUT
+
+      - name: Update Cloud Run & Deploy Frontend
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          terraform -chdir=infra/gcp apply -auto-approve \
+            -var="gcp_project_id=${{ secrets.GCP_PROJECT_ID }}" \
+            -var="container_image=${{ steps.docker-build.outputs.image_uri }}" \
+            -var="aws_s3_bucket=${{ steps.tf-aws.outputs.s3_bucket }}" \
+            -var="aws_dynamodb_table=${{ steps.tf-aws.outputs.dynamodb_table }}" \
+            -var="aws_access_key_id=${{ steps.tf-aws.outputs.aws_key }}" \
+            -var="aws_secret_access_key=${{ steps.tf-aws.outputs.aws_secret }}" \
+            -var="entra_tenant_id=${{ secrets.ENTRA_TENANT_ID }}" \
+            -var="entra_client_id=${{ secrets.ENTRA_CLIENT_ID }}"
+
+          API_URL=$(terraform -chdir=infra/gcp output -raw backend_api_url)
+          FRONTEND_BUCKET=$(terraform -chdir=infra/gcp output -raw frontend_bucket_name)
+          FRONTEND_URL=$(terraform -chdir=infra/gcp output -raw frontend_url)
+
+          sed -i "s|__ENTRA_CLIENT_ID__|${{ secrets.ENTRA_CLIENT_ID }}|g" src/Frontend/index.html
+          sed -i "s|__API_BASE_URL__|${API_URL}|g" src/Frontend/index.html
+          sed -i "s|__GA_MEASUREMENT_ID__|${{ secrets.GA_MEASUREMENT_ID }}|g" src/Frontend/index.html
+
+          gcloud storage cp src/Frontend/index.html "gs://${FRONTEND_BUCKET}/index.html" --cache-control="no-cache, max-age=0"
+
+          echo "### Deployment Complete!" >> $GITHUB_STEP_SUMMARY
+          echo "- **Frontend URL:** ${FRONTEND_URL}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Backend API URL:** ${API_URL}" >> $GITHUB_STEP_SUMMARY

@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MultiCloud Photo Vault</title>
+
+    
+    
+    
+    <script async src="https://www.googletagmanager.com/gtag/js?id=__GA_MEASUREMENT_ID__"></script>
+    <script>
+        window.dataLayer = window.dataLayer || [];
+        function gtag() { dataLayer.push(arguments); }
+        gtag('js', new Date());
+        gtag('config', '__GA_MEASUREMENT_ID__');
+    </script>
+
+    
+    <script src="https://alcdn.msauth.net/browser/2.38.3/js/msal-browser.min.js"></script>
+
+    <style>
+        :root { --primary: #2563eb; --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8; }
+        * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; }
+        body { margin: 0; background: var(--bg); color: var(--text); min-height: 100vh; }
+        header { background: var(--card); padding: 1rem 2rem; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; }
+        .badge { font-size: 0.75rem; background: #1d4ed8; padding: 0.25rem 0.6rem; border-radius: 999px; margin-left: 0.5rem; }
+        main { max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+        .card { background: var(--card); border: 1px solid #334155; border-radius: 12px; padding: 1.5rem; margin-bottom: 1.5rem; }
+        button { background: var(--primary); color: white; border: none; padding: 0.6rem 1.2rem; border-radius: 8px; cursor: pointer; font-weight: 600; }
+        button:hover { opacity: 0.9; }
+        button.danger { background: #dc2626; padding: 0.4rem 0.8rem; font-size: 0.85rem; }
+        button.secondary { background: #475569; }
+        input[type="text"], input[type="file"] { background: #0f172a; color: var(--text); border: 1px solid #334155; padding: 0.6rem; border-radius: 8px; width: 100%; margin-bottom: 0.8rem; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 1rem; }
+        .photo-card { background: #0f172a; border: 1px solid #334155; border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
+        .photo-card img { width: 100%; height: 180px; object-fit: cover; background: #020617; }
+        .photo-info { padding: 0.8rem; flex: 1; display: flex; flex-direction: column; justify-content: space-between; }
+        .status { font-size: 0.75rem; padding: 0.2rem 0.5rem; border-radius: 6px; display: inline-block; margin-bottom: 0.5rem; }
+        .status.PROCESSED { background: #15803d; color: #dcfce7; }
+        .status.UPLOADED { background: #b45309; color: #fef3c7; }
+        #statusMsg { color: #38bdf8; margin-top: 0.5rem; font-size: 0.9rem; }
+        .hidden { display: none; }
+    </style>
+</head>
+<body>
+<header>
+    <div>
+        <strong>MultiCloud Photo Vault</strong>
+        <span class="badge">GCP Cloud Run + AWS S3/Lambda + Entra ID</span>
+    </div>
+    <div>
+        <span id="userLabel" style="margin-right: 1rem; color: var(--muted);"></span>
+        <button id="loginBtn" onclick="signIn()">Sign in with Microsoft Entra ID</button>
+        <button id="logoutBtn" class="secondary hidden" onclick="signOut()">Sign out</button>
+    </div>
+</header>
+
+<main>
+    <div id="welcomeCard" class="card">
+        <h2>Welcome to MultiCloud Photo Vault</h2>
+        <p style="color: var(--muted);">Sign in with your Microsoft Entra ID account to upload private photos to AWS S3, trigger serverless thumbnail generation via AWS Lambda, and manage metadata in DynamoDB through a .NET 8 API hosted on Google Cloud Run.</p>
+    </div>
+
+    <div id="appSection" class="hidden">
+        <div class="card">
+            <h3>Upload New Photo</h3>
+            <input type="file" id="photoFile" accept="image/*" />
+            <input type="text" id="photoCaption" placeholder="Enter a caption for this photo..." />
+            <button onclick="uploadPhoto()">Upload to Vault</button>
+            <button class="secondary" onclick="loadPhotos()" style="margin-left: 0.5rem;">Refresh Gallery</button>
+            <div id="statusMsg"></div>
+        </div>
+
+        <div class="card">
+            <h3>Your Private Gallery</h3>
+            <div id="galleryGrid" class="grid"></div>
+        </div>
+    </div>
+</main>
+
+<script>
+    const CONFIG = {
+        clientId: "__ENTRA_CLIENT_ID__",
+        apiBaseUrl: "__API_BASE_URL__",
+        scopes: ["api://__ENTRA_CLIENT_ID__/access_as_user"]
+    };
+
+    const msalInstance = new msal.PublicClientApplication({
+        auth: {
+            clientId: CONFIG.clientId,
+            authority: "https://login.microsoftonline.com/common",
+            redirectUri: window.location.origin + window.location.pathname
+        },
+        cache: { cacheLocation: "sessionStorage" }
+    });
+
+    let activeAccount = null;
+
+    async function initAuth() {
+        const resp = await msalInstance.handleRedirectPromise();
+        if (resp && resp.account) {
+            activeAccount = resp.account;
+        } else {
+            const accounts = msalInstance.getAllAccounts();
+            if (accounts.length > 0) activeAccount = accounts[0];
+        }
+        updateUI();
+    }
+
+    async function signIn() {
+        try {
+            const loginResp = await msalInstance.loginPopup({ scopes: CONFIG.scopes });
+            activeAccount = loginResp.account;
+            gtag('event', 'entra_login_success', { method: 'Microsoft Entra ID' });
+            updateUI();
+        } catch (err) {
+            alert("Login failed: " + err.message);
+        }
+    }
+
+    function signOut() {
+        msalInstance.logoutPopup();
+    }
+
+    async function getAccessToken() {
+        try {
+            const res = await msalInstance.acquireTokenSilent({ scopes: CONFIG.scopes, account: activeAccount });
+            return res.accessToken;
+        } catch {
+            const res = await msalInstance.acquireTokenPopup({ scopes: CONFIG.scopes });
+            return res.accessToken;
+        }
+    }
+
+    function updateUI() {
+        const loggedIn = !!activeAccount;
+        document.getElementById("loginBtn").classList.toggle("hidden", loggedIn);
+        document.getElementById("logoutBtn").classList.toggle("hidden", !loggedIn);
+        document.getElementById("welcomeCard").classList.toggle("hidden", loggedIn);
+        document.getElementById("appSection").classList.toggle("hidden", !loggedIn);
+        document.getElementById("userLabel").textContent = loggedIn ? activeAccount.username : "";
+        if (loggedIn) loadPhotos();
+    }
+
+    async function uploadPhoto() {
+        const fileInput = document.getElementById("photoFile");
+        const caption = document.getElementById("photoCaption").value;
+        const statusMsg = document.getElementById("statusMsg");
+
+        if (!fileInput.files.length) return alert("Please select an image first.");
+        const file = fileInput.files[0];
+
+        try {
+            statusMsg.textContent = "1/3 Requesting secure pre-signed URL from Google Cloud Run...";
+            const token = await getAccessToken();
+
+            const initRes = await fetch(`${CONFIG.apiBaseUrl}/api/photos/upload-url`, {
+                method: "POST",
+                headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
+                body: JSON.stringify({ fileName: file.name, contentType: file.type || "image/jpeg", caption })
+            });
+            if (!initRes.ok) throw new Error("API rejected request: " + initRes.status);
+            const { uploadUrl } = await initRes.json();
+
+            statusMsg.textContent = "2/3 Uploading binary file directly to private AWS S3 bucket...";
+            const s3Res = await fetch(uploadUrl, {
+                method: "PUT",
+                headers: { "Content-Type": file.type || "image/jpeg" },
+                body: file
+            });
+            if (!s3Res.ok) throw new Error("S3 upload failed: " + s3Res.status);
+
+            
+            
+            gtag('event', 'upload_photo', {
+                file_name: file.name,
+                file_type: file.type || "image/jpeg"
+            });
+
+            statusMsg.textContent = "3/3 Uploaded! AWS Lambda is generating thumbnail...";
+            fileInput.value = "";
+            document.getElementById("photoCaption").value = "";
+
+            await loadPhotos();
+            setTimeout(loadPhotos, 4000);
+        } catch (err) {
+            statusMsg.textContent = "Error: " + err.message;
+        }
+    }
+
+    async function loadPhotos() {
+        const grid = document.getElementById("galleryGrid");
+        try {
+            const token = await getAccessToken();
+            const res = await fetch(`${CONFIG.apiBaseUrl}/api/photos`, {
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+            const photos = await res.json();
+
+            if (!photos.length) {
+                grid.innerHTML = "<p style='color: var(--muted);'>No photos yet. Upload your first photo above!</p>";
+                return;
+            }
+
+            grid.innerHTML = photos.map(p => `
+          <div class="photo-card">
+            <a href="${p.originalUrl}" target="_blank" title="Open full size">
+              <img src="${p.thumbnailUrl}" alt="${p.fileName}" />
+            </a>
+            <div class="photo-info">
+              <div>
+                <span class="status ${p.status}">${p.status}</span>
+                <div style="font-weight: 600; margin-bottom: 0.3rem;">${p.caption || p.fileName}</div>
+              </div>
+              <button class="danger" onclick="deletePhoto('${p.photoId}')">Delete</button>
+            </div>
+          </div>
+        `).join("");
+        } catch (err) {
+            grid.innerHTML = `<p style='color: #f87171;'>Failed to load photos: ${err.message}</p>`;
+        }
+    }
+
+    async function deletePhoto(photoId) {
+        if (!confirm("Delete this photo from AWS S3 and DynamoDB?")) return;
+        const token = await getAccessToken();
+        await fetch(`${CONFIG.apiBaseUrl}/api/photos/${photoId}`, {
+            method: "DELETE",
+            headers: { "Authorization": `Bearer ${token}` }
+        });
+        loadPhotos();
+    }
+
+    initAuth();
+</script>
+</body>
+</html>
